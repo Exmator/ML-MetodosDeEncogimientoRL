@@ -1,0 +1,781 @@
+---
+title: "Análisis de Satisfacción del Usuario SITP"
+subtitle: "Identificación de variables de mayor impacto mediante regularización"
+author: "Análisis de datos SITP"
+date: "`r format(Sys.Date(), '%d de %B de %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    number_sections: true
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 10,
+  fig.height = 6
+)
+```
+
+---
+
+# Introducción
+
+Este notebook tiene como objetivo identificar las variables que **más impactan en la satisfacción general** de los usuarios del Sistema Integrado de Transporte Público (SITP) de Bogotá, a partir de los datos recolectados en una encuesta de percepción.
+
+## Descripción de las variables
+
+Las variables predictoras (`esc_deberia_ser_*`) representan la **brecha entre expectativa y realidad** de cada atributo del servicio:
+
+$$\text{esc\_deberia\_ser} = \text{Importancia percibida} - \text{Satisfacción obtenida}$$
+
+- **Valores positivos**: el sistema está *por debajo* de lo esperado por el usuario (insatisfacción).  
+- **Valores negativos**: el sistema *supera* las expectativas del usuario (deleite).  
+- **Variable objetivo**: `satisfaccion` → escala de 0 a 10.
+
+La presencia de muchas variables predictoras con posible multicolinealidad (los atributos del transporte suelen estar correlacionados) hace de este problema un caso ideal para la **regularización** mediante redes elásticas (Elastic Net, Ridge y Lasso).
+
+---
+
+# Preparación del entorno
+
+```{r librerias}
+# Instalar paquetes si no están disponibles
+paquetes_requeridos <- c("glmnet", "caret", "tidyverse", "corrplot",
+                          "ggcorrplot", "knitr", "kableExtra")
+paquetes_nuevos <- paquetes_requeridos[
+  !paquetes_requeridos %in% installed.packages()[, "Package"]
+]
+if (length(paquetes_nuevos) > 0) install.packages(paquetes_nuevos)
+
+library(glmnet)
+library(caret)
+library(tidyverse)
+library(corrplot)
+library(ggcorrplot)
+library(knitr)
+library(kableExtra)
+```
+
+---
+
+# Carga y exploración de los datos
+
+```{r carga_datos}
+# Ajusta la ruta al archivo si es necesario
+datos <- readxl::read_excel("satisf_sitp_reg.xlsx")
+
+# Renombrar el identificador
+datos <- datos %>% rename(ID = `...1`)
+
+cat("Dimensiones del dataset:", nrow(datos), "filas x", ncol(datos), "columnas\n")
+```
+
+```{r}
+# Conversión de tipos de dato
+datos <- datos %>%
+  mutate(across(-ID, ~ as.numeric(as.character(.))))
+```
+
+
+## Estructura del dataset
+
+```{r estructura}
+# Vista rápida de las primeras filas
+kable(head(datos[, 1:6], 5),
+      caption = "Primeras filas (primeras 6 columnas)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+```{r resumen}
+# Resumen estadístico de la variable objetivo
+datos %>%
+  summarise(
+    n          = sum(!is.na(satisfaccion)),
+    Media      = round(mean(satisfaccion, na.rm = TRUE), 2),
+    Mediana    = round(median(satisfaccion, na.rm = TRUE), 2),
+    DE         = round(sd(satisfaccion, na.rm = TRUE), 2),
+    Min        = min(satisfaccion, na.rm = TRUE),
+    Max        = max(satisfaccion, na.rm = TRUE),
+    NAs        = sum(is.na(satisfaccion))
+  ) %>%
+  kable(caption = "Resumen estadistico de la variable Satisfaccion") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+## Distribución de la satisfacción
+
+```{r dist_satisfaccion}
+ggplot(datos, aes(x = satisfaccion)) +
+  geom_histogram(binwidth = 1, fill = "#2c7fb8", color = "white", alpha = 0.85) +
+  geom_vline(aes(xintercept = mean(satisfaccion, na.rm = TRUE)),
+             color = "#d73027", linetype = "dashed", linewidth = 1) +
+  annotate("text",
+           x    = mean(datos$satisfaccion, na.rm = TRUE) + 0.6,
+           y    = 45,
+           label = paste0("Media = ",
+                          round(mean(datos$satisfaccion, na.rm = TRUE), 2)),
+           color = "#d73027", size = 4) +
+  scale_x_continuous(breaks = 0:10) +
+  labs(
+    title   = "Distribución de la Satisfacción General con el SITP",
+    subtitle = "Escala de 0 a 10",
+    x = "Satisfacción",
+    y = "Frecuencia"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+## Valores perdidos
+
+```{r valores_perdidos}
+datos_limpios <- datos %>% select(-ID)
+
+na_resumen <- datos_limpios %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "NAs") %>%
+  filter(NAs > 0) %>%
+  arrange(desc(NAs))
+
+if (nrow(na_resumen) == 0) {
+  cat("✔ No se encontraron valores perdidos en el dataset.\n")
+} else {
+  kable(na_resumen, caption = "Variables con valores perdidos") %>%
+    kable_styling(bootstrap_options = "striped", full_width = FALSE)
+}
+
+# Eliminar filas con NA en la variable objetivo o predictores
+datos_modelo <- datos_limpios %>% drop_na()
+cat("Registros disponibles para modelado:", nrow(datos_modelo), "\n")
+```
+
+---
+
+# Análisis de multicolinealidad (PCA)
+
+Dado que las variables `esc_deberia_ser_*` capturan percepciones de aspectos del mismo sistema de transporte, es esperable que exista cierta multicolinealidad entre ellas. Un Análisis de Componentes Principales (PCA) permite cuantificar este fenómeno.
+
+```{r pca}
+predictores_df <- datos_modelo %>% select(-satisfaccion)
+predictores_mat <- as.matrix(predictores_df)
+
+pca_sitp <- prcomp(predictores_mat, center = TRUE, scale. = TRUE)
+pca_summary <- summary(pca_sitp)
+
+# Varianza acumulada
+var_acum <- pca_summary$importance[3, ]
+n_comp_80 <- which(var_acum >= 0.80)[1]
+n_comp_50 <- which(var_acum >= 0.50)[1]
+
+cat(sprintf(
+  "Componentes para explicar el 50%% de la varianza: %d (de %d variables)\n",
+  n_comp_50, ncol(predictores_df)
+))
+cat(sprintf(
+  "Componentes para explicar el 80%% de la varianza: %d (de %d variables)\n",
+  n_comp_80, ncol(predictores_df)
+))
+```
+
+```{r pca_plot}
+varianza_pc <- data.frame(
+  PC             = 1:length(pca_summary$importance[2, ]),
+  Var_individual = pca_summary$importance[2, ] * 100,
+  Var_acumulada  = pca_summary$importance[3, ] * 100
+)
+
+ggplot(varianza_pc[1:20, ], aes(x = PC)) +
+  geom_col(aes(y = Var_individual), fill = "#2c7fb8", alpha = 0.8) +
+  geom_line(aes(y = Var_acumulada), color = "#d73027",
+            linewidth = 1.2, linetype = "solid") +
+  geom_point(aes(y = Var_acumulada), color = "#d73027", size = 2) +
+  geom_hline(yintercept = 80, linetype = "dashed", color = "gray40") +
+  scale_x_continuous(breaks = 1:20) +
+  labs(
+    title   = "Análisis de Componentes Principales (primeros 20 CPs)",
+    subtitle = "Barras: varianza individual | Línea roja: varianza acumulada",
+    x = "Componente Principal",
+    y = "Varianza explicada (%)"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+> **Interpretación:** Si el 80% de la varianza se explica con un número de componentes significativamente menor al número de variables, existe multicolinealidad moderada-alta, lo que justifica el uso de modelos regularizados.
+
+---
+
+# Matriz de correlación entre predictores
+
+```{r correlacion, fig.height=9}
+cor_mat <- cor(predictores_mat, use = "complete.obs")
+
+# Etiquetas cortas para el gráfico
+etiquetas_cortas <- str_remove(colnames(predictores_mat), "esc_deberia_ser_")
+
+# Limitar longitud para legibilidad
+etiquetas_cortas <- str_trunc(etiquetas_cortas, 22)
+colnames(cor_mat) <- etiquetas_cortas
+rownames(cor_mat) <- etiquetas_cortas
+
+corrplot(cor_mat,
+         method  = "color",
+         type    = "upper",
+         order   = "hclust",
+         tl.cex  = 0.55,
+         tl.col  = "black",
+         col     = colorRampPalette(c("#d73027","white","#2c7fb8"))(200),
+         title   = "Matriz de correlación entre variables predictoras",
+         mar     = c(0, 0, 1, 0))
+```
+
+---
+
+# Partición de los datos (entrenamiento / prueba)
+
+```{r particion}
+set.seed(49584)
+
+X <- as.matrix(datos_modelo %>% select(-satisfaccion))
+y <- as.matrix(datos_modelo$satisfaccion)
+
+# 80% entrenamiento, 20% prueba
+idx_train <- sample.int(nrow(datos_modelo), floor(0.80 * nrow(datos_modelo)))
+
+X_train <- X[idx_train, ];  y_train <- y[idx_train, , drop = FALSE]
+X_test  <- X[-idx_train, ]; y_test  <- y[-idx_train, , drop = FALSE]
+
+cat("Entrenamiento:", nrow(X_train), "registros\n")
+cat("Prueba:       ", nrow(X_test),  "registros\n")
+```
+
+---
+
+# Modelo de referencia: Regresión lineal stepwise
+
+Antes de aplicar regularización, construimos un modelo de regresión lineal clásico con selección stepwise de variables. Esto nos sirve como línea base de comparación y permite observar los problemas asociados a la multicolinealidad.
+
+```{r modelo_stepwise}
+datos_train_df <- data.frame(X_train, satisfaccion = y_train[, 1])
+datos_test_df  <- data.frame(X_test,  satisfaccion = y_test[, 1])
+
+modelo_full <- lm(satisfaccion ~ ., data = datos_train_df)
+modelo_step <- step(modelo_full, direction = "both", trace = 0)
+summary(modelo_step)
+```
+
+```{r coef_stepwise_plot}
+# Extraer coeficientes
+coef_step <- summary(modelo_step)$coefficients
+coef_step_df <- as.data.frame(coef_step) %>%
+  rownames_to_column("Variable") %>%
+  rename(Estimado = Estimate, Error = `Std. Error`,
+         Valor_t = `t value`, Valor_P = `Pr(>|t|)`) %>%
+  filter(Variable != "(Intercept)") %>%
+  mutate(Variable = str_remove(Variable, "esc_deberia_ser_"),
+         Significativo = ifelse(Valor_P < 0.05, "Sí", "No")) %>%
+  arrange(desc(abs(Valor_t)))
+
+ggplot(coef_step_df, aes(x = reorder(Variable, abs(Valor_t)),
+                          y = Valor_t,
+                          fill = Significativo)) +
+  geom_col() +
+  geom_text(aes(label = round(Valor_t, 2)),
+            hjust = ifelse(coef_step_df$Valor_t >= 0, -0.15, 1.15),
+            size = 3) +
+  scale_fill_manual(values = c("Sí" = "#2c7fb8", "No" = "#bdbdbd")) +
+  coord_flip() +
+  labs(
+    title    = "Importancia de variables: Modelo Stepwise",
+    subtitle = "Ordenado por valor |t| — Azul: significativo (p < 0.05)",
+    x = NULL, y = "Estadístico t",
+    fill = "Significativo"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+---
+
+# Función auxiliar: extracción de coeficientes
+
+```{r funcion_coef}
+# Función reutilizable para extraer y ordenar coeficientes de modelos glmnet
+tener_coeficientes <- function(model, lambda_value) {
+  coef_values <- coef(model, s = lambda_value)
+  coef_df <- as.data.frame(as.matrix(coef_values)) %>%
+    rownames_to_column("Variable") %>%
+    rename(Coeficiente = 2) %>%
+    filter(Variable != "(Intercept)") %>%
+    mutate(Variable = str_remove(Variable, "esc_deberia_ser_")) %>%
+    arrange(desc(abs(Coeficiente)))
+  return(coef_df)
+}
+```
+
+---
+
+# Regularización Ridge (α = 0)
+
+Ridge penaliza la suma de los **cuadrados** de los coeficientes (norma L2). No lleva coeficientes exactamente a cero, pero los encoge hacia él. Es ideal cuando todas las variables contribuyen algo a la predicción.
+
+```{r ridge_cv}
+set.seed(49584)
+modelo_ridge_cv <- cv.glmnet(X_train, y_train, alpha = 0, nfolds = 5)
+
+# Gráfico lambda vs MSE
+plot(modelo_ridge_cv,
+     main = "Ridge: Lambda vs MSE (validación cruzada)")
+
+cat("Lambda mínimo (lambda.min):", round(modelo_ridge_cv$lambda.min, 4), "\n")
+cat("Lambda 1 SE  (lambda.1se): ", round(modelo_ridge_cv$lambda.1se, 4), "\n")
+```
+
+```{r ridge_coef_plot}
+coef_ridge <- tener_coeficientes(modelo_ridge_cv, modelo_ridge_cv$lambda.min)
+
+# Top 20 variables
+top20_ridge <- coef_ridge %>%
+  filter(Coeficiente != 0) %>%
+  slice_head(n = 20) %>%
+  mutate(Direccion = ifelse(Coeficiente > 0, "Negativo (gap > 0)", "Positivo (gap < 0)"))
+
+ggplot(top20_ridge,
+       aes(x = reorder(Variable, abs(Coeficiente)),
+           y = Coeficiente,
+           fill = Direccion)) +
+  geom_col() +
+  geom_text(aes(label = round(Coeficiente, 3)),
+            hjust = ifelse(top20_ridge$Coeficiente >= 0, -0.1, 1.1),
+            size = 3) +
+  scale_fill_manual(values = c("Negativo (gap > 0)" = "#d73027",
+                                "Positivo (gap < 0)" = "#2c7fb8")) +
+  coord_flip() +
+  labs(
+    title    = "Top 20 variables: Modelo Ridge (λ mínimo)",
+    subtitle = "Rojo: mayor brecha negativa (sistema peor de lo esperado)\nAzul: brecha positiva (sistema mejor de lo esperado)",
+    x = NULL, y = "Coeficiente Ridge",
+    fill = "Efecto sobre satisfacción"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+---
+
+# Regularización Lasso (α = 1)
+
+Lasso penaliza la suma de los **valores absolutos** de los coeficientes (norma L1). Puede llevar coeficientes exactamente a cero, realizando así una **selección automática de variables**.
+
+```{r lasso_cv}
+set.seed(49584)
+modelo_lasso_cv <- cv.glmnet(X_train, y_train, alpha = 1, nfolds = 5)
+
+plot(modelo_lasso_cv,
+     main = "Lasso: Lambda vs MSE (validación cruzada)")
+
+cat("Lambda mínimo (lambda.min):", round(modelo_lasso_cv$lambda.min, 4), "\n")
+cat("Lambda 1 SE  (lambda.1se): ", round(modelo_lasso_cv$lambda.1se, 4), "\n")
+```
+
+```{r lasso_trayectorias, fig.height=7}
+# Trayectorias de coeficientes Lasso
+modelo_lasso_tray <- glmnet(X_train, y_train, alpha = 1)
+plot(modelo_lasso_tray, xvar = "lambda",
+     label = FALSE,
+     main  = "Trayectorias de coeficientes Lasso vs log(λ)")
+abline(v = log(modelo_lasso_cv$lambda.min), col = "#d73027",
+       lty = 2, lwd = 1.5)
+abline(v = log(modelo_lasso_cv$lambda.1se), col = "#2c7fb8",
+       lty = 2, lwd = 1.5)
+legend("topright",
+       legend = c("lambda.min", "lambda.1se"),
+       col    = c("#d73027", "#2c7fb8"),
+       lty    = 2, lwd = 1.5, bty = "n")
+```
+
+```{r lasso_coef_plot}
+coef_lasso <- tener_coeficientes(modelo_lasso_cv, modelo_lasso_cv$lambda.min)
+
+# Variables con coeficiente ≠ 0 (seleccionadas por Lasso)
+vars_lasso <- coef_lasso %>% filter(Coeficiente != 0)
+
+cat("Variables seleccionadas por Lasso (λ.min):", nrow(vars_lasso), "\n")
+
+vars_lasso_plot <- vars_lasso %>%
+  mutate(Direccion = ifelse(Coeficiente > 0, "Negativo (gap > 0)", "Positivo (gap < 0)"))
+
+ggplot(vars_lasso_plot,
+       aes(x = reorder(Variable, abs(Coeficiente)),
+           y = Coeficiente,
+           fill = Direccion)) +
+  geom_col() +
+  geom_text(aes(label = round(Coeficiente, 3)),
+            hjust = ifelse(vars_lasso_plot$Coeficiente >= 0, -0.1, 1.1),
+            size = 3) +
+  scale_fill_manual(values = c("Negativo (gap > 0)" = "#d73027",
+                                "Positivo (gap < 0)" = "#2c7fb8")) +
+  coord_flip() +
+  labs(
+    title    = "Variables seleccionadas: Modelo Lasso (λ mínimo)",
+    subtitle = "Solo variables con coeficiente ≠ 0 (selección automática Lasso)",
+    x = NULL, y = "Coeficiente Lasso",
+    fill = "Efecto sobre satisfacción"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+---
+
+# Red Elástica: búsqueda de hiperparámetros
+
+La red elástica combina las penalizaciones L1 (Lasso) y L2 (Ridge) mediante el parámetro α. Con α = 0 obtenemos Ridge puro y con α = 1 Lasso puro. Probamos valores de α de 0.1 a 0.9.
+
+```{r elastic_gridsearch, cache=TRUE}
+set.seed(49584)
+
+# Grilla de búsqueda combinando los lambdas de lasso y ridge
+hyper_grid <- expand.grid(
+  alpha  = seq(0.1, 0.9, by = 0.1),
+  lambda = unique(c(modelo_lasso_cv$lambda, modelo_ridge_cv$lambda))
+)
+
+control_cv <- trainControl(method = "cv", number = 10)
+
+red_elastica_fit <- train(
+  x         = X_train,
+  y         = y_train[, 1],
+  method    = "glmnet",
+  tuneGrid  = hyper_grid,
+  trControl = control_cv
+)
+
+cat("Mejor combinación de hiperparámetros:\n")
+print(red_elastica_fit$bestTune)
+```
+
+```{r elastic_plot}
+plot(red_elastica_fit,
+     main = "Red Elástica: RMSE por combinación de hiperparámetros")
+```
+
+```{r elastic_coef}
+# Ajustar modelo final con los mejores hiperparámetros
+alpha_optimo  <- red_elastica_fit$bestTune$alpha
+lambda_optimo <- red_elastica_fit$bestTune$lambda
+
+modelo_elastico_final <- glmnet(X_train, y_train,
+                                 alpha  = alpha_optimo,
+                                 lambda = lambda_optimo)
+
+coef_elastico <- tener_coeficientes(modelo_elastico_final, lambda_optimo)
+
+vars_elastic <- coef_elastico %>%
+  filter(Coeficiente != 0) %>%
+  slice_head(n = 25) %>%
+  mutate(Direccion = ifelse(Coeficiente > 0, "Negativo (gap > 0)", "Positivo (gap < 0)"))
+
+ggplot(vars_elastic,
+       aes(x = reorder(Variable, abs(Coeficiente)),
+           y = Coeficiente,
+           fill = Direccion)) +
+  geom_col() +
+  geom_text(aes(label = round(Coeficiente, 3)),
+            hjust = ifelse(vars_elastic$Coeficiente >= 0, -0.1, 1.1),
+            size = 3) +
+  scale_fill_manual(values = c("Negativo (gap > 0)" = "#d73027",
+                                "Positivo (gap < 0)" = "#2c7fb8")) +
+  coord_flip() +
+  labs(
+    title    = paste0("Top 25 variables: Red Elástica (α=", alpha_optimo,
+                      ", λ=", round(lambda_optimo, 4), ")"),
+    subtitle = "Rojo: mayor brecha negativa reduce la satisfacción",
+    x = NULL, y = "Coeficiente",
+    fill = "Efecto sobre satisfacción"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+---
+
+# Evaluación comparativa de modelos
+
+Comparamos el rendimiento predictivo de los cuatro modelos en la muestra de prueba usando el **RMSE** (Root Mean Squared Error) y el **R²**.
+
+```{r evaluacion}
+# Predicciones
+pred_step    <- predict(modelo_step, datos_test_df)
+pred_ridge   <- predict(modelo_ridge_cv, X_test, s = modelo_ridge_cv$lambda.min)[, 1]
+pred_lasso   <- predict(modelo_lasso_cv, X_test, s = modelo_lasso_cv$lambda.min)[, 1]
+pred_elastic <- predict(red_elastica_fit, X_test)
+
+y_real <- y_test[, 1]
+
+# Función para calcular métricas
+calcular_metricas <- function(real, pred, nombre) {
+  rmse <- sqrt(mean((real - pred)^2))
+  ss_res <- sum((real - pred)^2)
+  ss_tot <- sum((real - mean(real))^2)
+  r2 <- 1 - ss_res / ss_tot
+  data.frame(Modelo = nombre, RMSE = round(rmse, 4), R2 = round(r2, 4))
+}
+
+comparacion <- bind_rows(
+  calcular_metricas(y_real, pred_step,    "Stepwise (OLS)"),
+  calcular_metricas(y_real, pred_ridge,   "Ridge"),
+  calcular_metricas(y_real, pred_lasso,   "Lasso"),
+  calcular_metricas(y_real, pred_elastic, "Red Elástica")
+) %>% arrange(RMSE)
+
+kable(comparacion,
+      caption = "Comparación de modelos en muestra de prueba",
+      col.names = c("Modelo", "RMSE ↓", "R² ↑")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"),
+                full_width = FALSE) %>%
+  row_spec(1, bold = TRUE, background = "#e8f4f8")
+```
+
+```{r eval_plot}
+comparacion_plot <- comparacion %>%
+  mutate(Modelo = factor(Modelo, levels = Modelo))
+
+ggplot(comparacion_plot, aes(x = reorder(Modelo, RMSE), y = RMSE, fill = Modelo)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = round(RMSE, 4)), vjust = -0.5, size = 4) +
+  scale_fill_brewer(palette = "Blues", direction = -1) +
+  labs(
+    title = "Comparación de modelos: RMSE en muestra de prueba",
+    subtitle = "Menor RMSE = mejor predicción",
+    x = NULL, y = "RMSE"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+# Predicciones en entrenamiento
+pred_step_train    <- predict(modelo_step, datos_train_df)
+pred_ridge_train   <- predict(modelo_ridge_cv, X_train, s = modelo_ridge_cv$lambda.min)[, 1]
+pred_lasso_train   <- predict(modelo_lasso_cv, X_train, s = modelo_lasso_cv$lambda.min)[, 1]
+pred_elastic_train <- predict(red_elastica_fit, X_train)
+
+y_real_train <- y_train[, 1]
+
+# Tabla comparativa train vs test
+overfitting_df <- bind_rows(
+  data.frame(Modelo = "Stepwise (OLS)",
+             RMSE_train = sqrt(mean((y_real_train - pred_step_train)^2)),
+             RMSE_test  = sqrt(mean((y_real       - pred_step)^2))),
+  data.frame(Modelo = "Ridge",
+             RMSE_train = sqrt(mean((y_real_train - pred_ridge_train)^2)),
+             RMSE_test  = sqrt(mean((y_real       - pred_ridge)^2))),
+  data.frame(Modelo = "Lasso",
+             RMSE_train = sqrt(mean((y_real_train - pred_lasso_train)^2)),
+             RMSE_test  = sqrt(mean((y_real       - pred_lasso)^2))),
+  data.frame(Modelo = "Red Elástica",
+             RMSE_train = sqrt(mean((y_real_train - pred_elastic_train)^2)),
+             RMSE_test  = sqrt(mean((y_real       - pred_elastic)^2)))
+) %>%
+  mutate(
+    Incremento_pct = round((RMSE_test - RMSE_train) / RMSE_train * 100, 2),
+    Overfitting    = ifelse(Incremento_pct > 10, "⚠ Sí", "✔ No"),
+    RMSE_train     = round(RMSE_train, 4),
+    RMSE_test      = round(RMSE_test,  4)
+  )
+
+kable(overfitting_df,
+      caption  = "Diagnóstico de overfitting: RMSE entrenamiento vs prueba",
+      col.names = c("Modelo", "RMSE Train", "RMSE Test",
+                    "Incremento (%)", "Overfitting (umbral 10%)")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE) %>%
+  column_spec(5, bold = TRUE,
+              color = ifelse(overfitting_df$Overfitting == "⚠ Sí",
+                             "#d73027", "#2c7fb8"))
+
+# Gráfico comparativo
+overfitting_df %>%
+  pivot_longer(cols = c(RMSE_train, RMSE_test),
+               names_to = "Muestra", values_to = "RMSE") %>%
+  mutate(Muestra = recode(Muestra,
+                          "RMSE_train" = "Entrenamiento",
+                          "RMSE_test"  = "Prueba")) %>%
+  ggplot(aes(x = Modelo, y = RMSE, fill = Muestra)) +
+  geom_col(position = "dodge", width = 0.6) +
+  geom_hline(yintercept = 0, color = "gray40") +
+  scale_fill_manual(values = c("Entrenamiento" = "#2c7fb8",
+                                "Prueba"        = "#d73027")) +
+  labs(
+    title    = "Diagnóstico de overfitting por modelo",
+    subtitle = "Overfitting si RMSE prueba > 10% del RMSE entrenamiento",
+    x = NULL, y = "RMSE", fill = "Muestra"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+
+---
+
+# Ranking final de variables más influyentes
+
+Combinamos la importancia de variables de todos los modelos para obtener un **ranking robusto** basado en el promedio de los valores absolutos de los coeficientes estandarizados.
+
+```{r ranking_final}
+# Estandarizar coeficientes por modelo para hacerlos comparables
+estandarizar <- function(df) {
+  max_abs <- max(abs(df$Coeficiente), na.rm = TRUE)
+  df %>% mutate(Coef_norm = abs(Coeficiente) / max_abs)
+}
+
+coef_ridge_norm   <- tener_coeficientes(modelo_ridge_cv, modelo_ridge_cv$lambda.min) %>%
+  estandarizar() %>% select(Variable, Ridge = Coef_norm)
+
+coef_lasso_norm   <- tener_coeficientes(modelo_lasso_cv, modelo_lasso_cv$lambda.min) %>%
+  estandarizar() %>% select(Variable, Lasso = Coef_norm)
+
+coef_elastic_norm <- tener_coeficientes(modelo_elastico_final, lambda_optimo) %>%
+  estandarizar() %>% select(Variable, ElasticNet = Coef_norm)
+
+# Coeficientes stepwise (valor t absoluto normalizado)
+coef_step_norm <- coef_step_df %>%
+  select(Variable, Valor_t) %>%
+  mutate(Stepwise = abs(Valor_t) / max(abs(Valor_t), na.rm = TRUE)) %>%
+  select(Variable, Stepwise)
+
+# Unir todos
+ranking <- coef_ridge_norm %>%
+  full_join(coef_lasso_norm,   by = "Variable") %>%
+  full_join(coef_elastic_norm, by = "Variable") %>%
+  full_join(coef_step_norm,    by = "Variable") %>%
+  mutate(across(where(is.numeric), ~ replace_na(., 0))) %>%
+  mutate(Importancia_media = rowMeans(select(., Ridge, Lasso, ElasticNet, Stepwise))) %>%
+  arrange(desc(Importancia_media)) %>%
+  mutate(Ranking = row_number())
+
+# Mostrar top 15
+top15 <- ranking %>% slice_head(n = 15) %>%
+  mutate(across(where(is.numeric), ~ round(., 3)))
+
+kable(top15,
+      caption = "Top 15 variables con mayor impacto en la satisfacción SITP",
+      col.names = c("Variable", "Ridge", "Lasso", "Elastic Net",
+                    "Stepwise", "Importancia Media", "Ranking")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  column_spec(6, bold = TRUE, background = "#e8f4f8") %>%
+  row_spec(1:3, background = "#d4edda")
+```
+
+## Visualización del ranking final
+
+```{r ranking_plot, fig.height=8}
+top15_plot <- top15 %>%
+  pivot_longer(cols = c(Ridge, Lasso, ElasticNet, Stepwise),
+               names_to = "Modelo", values_to = "Importancia_norm")
+
+ggplot(top15_plot,
+       aes(x = reorder(Variable, Importancia_media),
+           y = Importancia_norm,
+           fill = Modelo)) +
+  geom_col(position = "dodge", width = 0.7) +
+  scale_fill_brewer(palette = "Set2") +
+  coord_flip() +
+  labs(
+    title    = "Top 15 variables más influyentes en la satisfacción SITP",
+    subtitle = "Importancia normalizada por modelo (1 = máximo en ese modelo)",
+    x = NULL, y = "Importancia normalizada",
+    fill = "Modelo"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+```{r dotplot_final, fig.height=7}
+# Gráfico de puntos para la importancia media final
+ggplot(ranking %>% slice_head(n = 20),
+       aes(x = Importancia_media,
+           y = reorder(Variable, Importancia_media))) +
+  geom_segment(aes(x = 0, xend = Importancia_media,
+                   y = reorder(Variable, Importancia_media),
+                   yend = reorder(Variable, Importancia_media)),
+               color = "gray70", linewidth = 0.8) +
+  geom_point(aes(color = Importancia_media), size = 4) +
+  scale_color_gradient(low = "#fdbb84", high = "#d7301f") +
+  labs(
+    title    = "Top 20 variables con mayor impacto promedio",
+    subtitle = "Promedio de importancia normalizada en los 4 modelos",
+    x = "Importancia media normalizada",
+    y = NULL,
+    color = "Importancia"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+---
+
+# Interpretación de resultados
+
+```{r interpretacion}
+top5 <- ranking %>% slice_head(n = 5) %>% pull(Variable)
+cat("Las 5 variables con mayor impacto en la satisfacción del usuario SITP son:\n")
+for (i in seq_along(top5)) cat(sprintf("  %d. %s\n", i, top5[i]))
+```
+
+## Guía de interpretación
+
+**¿Qué significa que una variable `esc_deberia_ser_*` tenga un coeficiente negativo?**
+
+Un coeficiente **negativo** indica que a mayor brecha positiva en esa variable (el sistema está más lejos de lo esperado), **la satisfacción disminuye**. Esto es lo esperable: cuando el sistema falla en un atributo importante, la satisfacción general cae.
+
+**¿Cómo priorizar mejoras?**
+
+Las variables con mayor importancia en el ranking final son aquellas donde:
+
+1. El **impacto en satisfacción es alto** (coeficiente grande en valor absoluto).
+2. La **brecha promedio es positiva** (el sistema está por debajo de las expectativas en promedio para esa variable).
+
+Estas representan las **oportunidades de mejora de mayor retorno** para el SITP.
+
+---
+
+# Conclusiones
+
+```{r conclusiones_tabla}
+conclusiones <- data.frame(
+  Aspecto = c(
+    "Multicolinealidad",
+    "Modelo base (Stepwise)",
+    "Ridge",
+    "Lasso",
+    "Red Elástica",
+    "Modelo recomendado"
+  ),
+  Hallazgo = c(
+    "Presencia de multicolinealidad moderada-alta entre variables de percepción. Justifica regularización.",
+    "Selecciona variables automáticamente pero es inestable con multicolinealidad. Útil como referencia.",
+    "Mantiene todas las variables, estabiliza coeficientes. Buena interpretabilidad relativa.",
+    "Selección automática de variables. Identifica el subconjunto más parsimonioso de atributos críticos.",
+    "Combina lo mejor de Ridge y Lasso. Generalmente el mejor predictor en validación.",
+    "Red Elástica para predicción; Lasso para identificar el conjunto mínimo de variables relevantes."
+  )
+)
+
+kable(conclusiones, col.names = c("Aspecto", "Hallazgo")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  column_spec(1, bold = TRUE, width = "20%") %>%
+  column_spec(2, width = "80%")
+```
+
+---
+
+*Notebook generado con R Markdown. Para reproducir el análisis, asegúrese de tener instalados los paquetes `glmnet`, `caret`, `tidyverse`, `corrplot`, `ggcorrplot`, `knitr`, `kableExtra` y `readxl`.*
